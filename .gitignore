@@ -1,0 +1,47 @@
+# Build outputs
+/target/
+/dist/
+/build/
+/design-mockups/
+/node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local configuration and credentials
+.env*
+!.env.example
+!.env.sample
+*.key
+*.pem
+*.pfx
+*.p12
+*.db
+*.sqlite
+*.log
+*.egg-info/
+.pytest_cache/
+
+# Local tooling — do not commit
+.Codex/
+AGENTS.md
+.Codex-no-auto
+.anthropic/
+.cursor/
+.cursorrules
+.aider*
+.continue/
+.copilot/
+.windsurf/
+.codeium/
+*Codex*
+*anthropic*
+*claude*
+
+# Local Herdr type declarations from check
+/mods/questions/gpui-kit.d.ts
+/mods/questions/jsconfig.json
