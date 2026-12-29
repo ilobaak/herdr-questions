@@ -1,5 +1,6 @@
 {
   "place": "none",
   "title": "Questions",
+  "pane_questions": true,
   "focusable": true
 }

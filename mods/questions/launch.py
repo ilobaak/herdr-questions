@@ -15,7 +15,7 @@ def launch():
     record = record_for(address)
     socket = private_socket(record)
     if not socket:
-        raise BridgeError("Start this session with the Questions bar in Herdr.")
+        raise BridgeError("This helper requires a dedicated Herdr session.")
     if len(os.fsencode(socket)) > 103 or socket.exists():
         raise BridgeError("Cannot create a fresh local socket for this terminal.")
     endpoint = "unix://" + str(socket)

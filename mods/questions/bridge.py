@@ -54,9 +54,9 @@ def identify(address, record):
     foreground = record.get("foreground") or {}
     isolated = private_socket(record) is not None
     if isolated and not private_socket(record).exists():
-        raise BridgeError("Waiting for the local session. If it closed, start New Codex.")
+        raise BridgeError("Waiting for the local session.")
     if not isolated and "--no-daemon" in (foreground.get("argv") or []):
-        raise BridgeError("This session is standalone. Use New Codex to start a linked tab.")
+        raise BridgeError("This session runs without an app-server connection.")
     if (record.get("address") != address or record.get("state") != "live"
             or (not isolated and (record.get("status") or {}).get("app") != "codex")
             or not foreground.get("pid") or not record.get("created_ms")):
@@ -66,8 +66,12 @@ def identify(address, record):
     return key, cwd
 
 
-def terminal(address):
-    return identify(address, record_for(address))
+def terminal(address, previous=None):
+    current = record_for(address)
+    key, cwd = identify(address, current)
+    if previous and terminal_name(previous, cwd) != terminal_name(current, cwd):
+        raise BridgeError("This terminal changed conversations. No reply was sent.")
+    return key, cwd
 
 
 def executable():
@@ -178,7 +182,7 @@ class Server:
                     return {"data": []}
                 if method in ("turn/steer", "turn/start"):
                     raise BridgeError("Codex declined this reply. Check the active turn.")
-                raise BridgeError("Codex could not read this session. Relink or check the CLI version.")
+                raise BridgeError("Codex could not read this session. Check the CLI version.")
             return event["result"]
         raise BridgeError("The Codex connection closed.")
 
@@ -207,24 +211,112 @@ def title(thread):
     return " ".join(label.split())[:86]
 
 
-def candidates(server, cwd):
+def conversations(server, cwd, *, strict=False):
     result = []
     for thread_id in loaded_ids(server):
         try:
             thread = server.call("thread/read", {"threadId": thread_id})["thread"]
         except BridgeError:
+            if strict:
+                raise
             continue
         if eligible(thread, cwd):
-            result.append({"id": thread_id, "title": title(thread),
-                           "active": thread["status"]["type"] == "active"})
+            result.append(thread)
+    return result
+
+
+def summaries(threads):
+    result = [{"id": t["id"], "title": title(t), "active": t["status"]["type"] == "active"} for t in threads]
     return sorted(result, key=lambda row: (row["active"], row["id"]), reverse=True)
+
+
+def candidates(server, cwd):
+    return summaries(conversations(server, cwd))
+
+
+def terminal_title(record, cwd):
+    # The CLI rotates a braille spinner or prepends an attention status.
+    # Only compare complete names, never previews or truncated panel labels.
+    label = (record.get("title") or "").strip()
+    label = re.sub(r"^(?:[\u2800-\u28ff] |\[\s*[!.]\s*\] .*? \| )", "", label)
+    name, separator, project = label.rpartition(" | ")
+    folder = Path(cwd).name.casefold()
+    project = project.casefold()
+    shortened = project.endswith("...") and 3 < len(project) < len(folder) and folder.startswith(project[:-3])
+    return (name, True) if separator and (project == folder or shortened) else (label, False)
+
+
+def terminal_name(record, cwd):
+    return terminal_title(record, cwd)[0]
+
+
+def routes(server, cwd, record):
+    threads = conversations(server, cwd, strict=True)
+    if not record or not threads:
+        return summaries(threads), False
+
+    def owners(label):
+        return [t for t in threads if label and t.get("name") == label]
+
+    label, has_project = terminal_title(record, cwd)
+    named = owners(label)
+    if named:
+        return summaries(named), len(named) == 1
+    # The TUI can change its title before the new thread is readable.
+    pool = threads
+    if has_project:
+        pool = [t for t in threads if not t.get("name")]
+        if not pool:
+            return [], False
+    if server.dedicated:
+        return summaries(pool), len(pool) == 1
+
+    # hc ls can report the original shell's directory after cd. Use the
+    # foreground directory from hc get before assigning an unnamed terminal.
+    claimed = set()
+    unknown = False
+    try:
+        listing = subprocess.run(["hc", "ls"], capture_output=True, timeout=3, check=True)
+        live = {t["address"] for t in json.loads(listing.stdout)["terminals"]
+                if t.get("state") == "live" and t.get("agent") == "codex"}
+        if record["address"] not in live:
+            raise BridgeError("The terminal changed. Check your draft.")
+        for address in live - {record["address"]}:
+            peer = record_for(address)
+            if private_socket(peer) or directory((peer.get("foreground") or {}).get("cwd") or peer["cwd"]) != cwd:
+                continue
+            matches = owners(terminal_name(peer, cwd))
+            if len(matches) == 1:
+                claimed.add(matches[0]["id"])
+            else:
+                unknown = True
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        unknown = True
+    choices = summaries(t for t in pool if t["id"] not in claimed)
+    return choices, len(choices) == 1 and not unknown
+
+
+def discover(server, cwd, key, record=None):
+    """Read current questions without attaching, starting a turn or writing to a terminal."""
+    choices, bound = routes(server, cwd, record)
+    matches = []
+    for choice in choices:
+        try:
+            current = snapshot(server, choice["id"], cwd, key)
+        except BridgeError:
+            # A session can close between the listing and the read.
+            continue
+        if current["state"] in ("pending", "finished"):
+            matches.append({**choice, **current})
+    state = "waiting" if any(c["active"] for c in choices) else "idle"
+    return {"key": key, "state": state, "matches": matches, "single": len(choices) == 1, "bound": bound}
 
 
 def other_conversations(server, thread_id):
     # A TUI can keep the previous conversation loaded after /new or /resume.
     loaded = loaded_ids(server)
     if thread_id not in loaded:
-        raise BridgeError("This conversation closed. Link the terminal again.")
+        raise BridgeError("This conversation closed. Copy any drafts before dismissing.")
     if not server.dedicated:
         return ["shared"]
     others = []
@@ -244,7 +336,8 @@ def pending_items(server, thread_id, turn_id):
     params = {"threadId": thread_id, "turnId": turn_id, "sortDirection": "desc",
               "limit": 64, "deferOutput": {"commandExecution": True, "mcpToolCall": True}}
     found = []
-    for _ in range(16):
+    seen = set()
+    while True:
         page = server.call("thread/items/list", params)
         for entry in page["data"]:
             if entry.get("turnId") != turn_id:
@@ -255,14 +348,171 @@ def pending_items(server, thread_id, turn_id):
             if (item["type"] == "agentMessage" and item.get("delivery") == "async"
                     and item.get("questions") and entry.get("completedAtMs") is not None):
                 found.append(item)
-        params["cursor"] = page.get("nextCursor")
-        if not params["cursor"]:
+        cursor = page.get("nextCursor")
+        if cursor is None:
             return list(reversed(found))
-    raise BridgeError("This turn has too much history. Use the native Codex prompt.")
+        if cursor in seen:
+            raise BridgeError("Codex repeated a page of history. Refresh before answering.")
+        seen.add(cursor)
+        params["cursor"] = cursor
+
+
+def normalize_number(line):
+    prefix = r"^( {0,3}(?:#{1,6}\s+)?)(\*\*|__)([1-9]\d{0,2})"
+    marker = re.match(prefix + r"(?:\2[.)]|[.)]\2)(?=\s)", line)
+    if marker:
+        return marker[0].replace(marker[2], "") + line[marker.end():]
+    return re.sub(prefix + r"([.)]\s+)(.+?)\2", r"\1\3\4**\5**", line)
+
+
+def question_lines(text):
+    fence = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+        elif marker := re.match(r"```+|~~~+", line):
+            fence = marker[0]
+            yield ""
+        elif line:
+            yield normalize_number(raw.rstrip())
+
+
+CHOICE = re.compile(r"(?:[-*•]\s+)?(\*\*|)([A-Za-z])[.)]\1(?:\s+(.+))?")
+
+
+def numbered_sections(lines):
+    """Group a numbered question with its body up to the next section."""
+    sections = []
+    section = None
+    intro = ""
+    for index, raw in enumerate(lines):
+        if heading := re.fullmatch(r" {0,3}#{1,6}\s+(.+)", raw):
+            title = heading[1]
+            section = None
+            if re.fullmatch(r"[1-9]\d{0,2}[.)]\s+.+[?？؟](?:\*\*)?", title):
+                if not sections and index:
+                    intro = lines[index - 1]
+                section = [title]
+                sections.append(section)
+        elif raw.strip() in ("---", "***", "___"):
+            section = None
+        elif section is not None:
+            section.append(raw)
+    return intro, sections
+
+
+def table_cells(raw):
+    if raw.startswith(("    ", "\t")) or raw.lstrip().startswith(">") or "|" not in raw:
+        return []
+    line = raw.strip().removeprefix("|").removesuffix("|")
+    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line)]
+
+
+def section_table(body):
+    for index in range(1, len(body) - 1):
+        rule = table_cells(body[index])
+        if len(rule) < 2 or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in rule):
+            continue
+        headers = table_cells(body[index - 1])
+        if len(headers) != len(rule) or not all(headers):
+            continue
+        rows = []
+        for raw in body[index + 1:]:
+            cells = table_cells(raw)
+            if not cells:
+                break
+            if len(cells) != len(headers) or not any(cells):
+                return None
+            rows.append(cells)
+        if rows:
+            rest = body[index + 1 + len(rows):]
+            prompt = next((m[2] for line in rest if (m := re.fullmatch(r"(\*\*|)(\w.*[?？؟])\1", line))), "")
+            return {"headers": headers, "rows": rows, "prompt": prompt}
+
+
+def numbered_block(lines):
+    numbers = [i for i, line in enumerate(lines) if re.match(r" {0,3}[1-9]\d{0,2}[.)]\s+", line)]
+    if len(numbers) < 2:
+        if lines and lines[0].endswith(":") and not lines[0].startswith((">", "#", "- ", "* ")):
+            return lines[0], lines[1:]
+        return "", lines
+    start, end = numbers[0], numbers[-1] + 1
+    while end < len(lines) and CHOICE.fullmatch(lines[end].lstrip()):
+        end += 1
+    if any(CHOICE.fullmatch(line.lstrip()) for line in lines[:start] + lines[end:]):
+        return "", lines
+    intro = lines[start - 1] if start else ""
+    return intro, lines[start:end]
+
+
+def prompt_block(lines):
+    intro, sections = numbered_sections(lines)
+    if not sections:
+        intro, block = numbered_block(lines)
+        return intro, [(line, []) for line in block]
+    prompts = []
+    for title, *body in sections:
+        prompts.append((title, body))
+        found = False
+        for raw in body:
+            if not raw.startswith(("    ", "\t")) and CHOICE.fullmatch(raw.lstrip()):
+                prompts.append((raw, []))
+                found = True
+            elif found:
+                break
+    return intro, prompts
+
+
+def list_requests_input(intro, questions):
+    if not intro:
+        return True
+    lead = intro.strip(" #*_:.").casefold()
+    if re.search(r"\b(please (answer|tell|confirm)|questions? for you|your (turn|input|answers?|feedback)|"
+                 r"(can|could|would) you (answer|tell|confirm)|i need (to know|to understand))\b", lead):
+        return True
+    if re.match(r"answer (these|the following)\b", lead) or re.fullmatch(
+            r"(?:here are |i have )?(?:my |a few |some |two |three |four |five |six |seven |eight |nine |ten |\d+ )?"
+            r"(?:quick )?questions?", lead):
+        return True
+    if re.search(r"\b(examples?|faq|frequently asked|should be able to|(?:might|may|could) ask|"
+                 r"(?:sample|hypothetical|interview|common|research) questions?|"
+                 r"answer (?:these|the following) questions?)\b", lead):
+        return False
+    return any(q["options"] or q.get("table")
+               or re.search(r"(?:^|[—–:-]\s+)should\b", q["title"], re.I)
+               or re.search(r"\b(you|your|(?:should|shall|can|do|would) (?:we|i))\b", q["title"], re.I)
+               for q in questions)
+
+
+def requests_input(title, body, table):
+    # A numbered report can answer its own headings, including with a table.
+    if not body or (table and table["prompt"]):
+        return True
+    if re.match(r"[\s*_]*(yes|no)\b", body[0], re.I):
+        return False
+    if re.match(r"(which|what)\b", title, re.I):
+        if re.search(r"\b(?:to|for) you\b", title, re.I) or re.match(
+                r"[\s*_]*(?:you (?:can|may|could)|feel free to|choose|select|pick)\b", body[0], re.I):
+            return True
+    return bool(re.search(r"\b(should|shall we|(do|would|are|could|can) you|prefer|choose|select|pick)\b", title, re.I)
+                or (table and re.match(r"which\b", title, re.I) and len(body) == len(table["rows"]) + 2))
+
+
+def direct_prompt(title, lines):
+    bold = f"**{title}**"
+    last = lines[-1].strip()
+    if last not in (title, bold):
+        if len(lines) < 2 or lines[-2].strip() != bold or re.match(r"[*_]*(yes|no)\b", last, re.I):
+            return False
+    prompt = re.split(r"[.!]\s+", title)[-1]
+    return bool(re.match(r"(?:(?:what|which|when|where|how)\s+(?:\S+\s+)*?)?"
+                         r"(?:do|would|are|could|can|will|have) you\b|(?:should|shall|may) I\b", prompt, re.I))
 
 
 def final_questions(turn):
-    """Recognize a complete list in the latest assistant reply, never terminal output."""
+    """Recognize complete question lists and direct prompts in the latest reply."""
     items = turn.get("items") or []
     item = items[-1] if items else {}
     if (item.get("type") != "agentMessage" or item.get("phase") != "final_answer"
@@ -272,47 +522,69 @@ def final_questions(turn):
     text = item.get("text") or ""
     if len(text) > 16384:
         return []
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if lines and lines[0].endswith(":") and not lines[0].startswith((">", "#", "- ", "* ")):
-        lines.pop(0)
     result = []
-    for line in lines:
-        choice = re.fullmatch(r"([A-Za-z])[.)]\s+(.+)", line)
-        if result and choice:
-            options = result[-1]["options"]
-            if ord(choice[1].upper()) != ord("A") + len(options):
+    listed = True
+    current = None
+    lines = list(question_lines(text))
+    intro, prompts = prompt_block(lines)
+    for raw, body in prompts:
+        line = raw.lstrip()
+        choice = CHOICE.fullmatch(line)
+        if current and choice:
+            options = current["options"]
+            if not choice[3] or ord(choice[2].upper()) != ord("A") + len(options):
                 return []
-            options.append(choice[2])
+            options.append(choice[3])
             continue
         question = re.fullmatch(r"(?:([1-9]\d{0,2})[.)]|[-*•])\s+(.+)", line)
-        if not question or (question[1] and int(question[1]) != len(result) + 1):
+        if not question:
+            listed = False
+        elif listed and question[1] and int(question[1]) != len(result) + 1:
             return []
-        title = question[2]
-        if title.startswith("**") and title.endswith("**"):
+        title = question[2] if question else line
+        detail = ""
+        if question and question[1] and (lead := re.fullmatch(r"\*\*(.+?[?？؟])\*\*\s+(.+)", title)):
+            title, detail = lead.groups()
+        elif title.startswith("**") and title.endswith("**"):
             title = title[2:-2].strip()
-        if len(title) < 2 or not title.endswith(("?", "？", "؟")):
-            return []
-        result.append({"id": f"{item['id']}:{len(result)}", "title": title, "options": []})
-    if len(result) < 2 or any(len(q["options"]) == 1 for q in result):
+        if (raw.startswith(("    ", "\t")) or title.startswith((">", "#"))
+                or len(title) < 2 or not title.endswith(("?", "？", "؟"))):
+            listed = False
+            current = None
+            continue
+        table = section_table(body)
+        current = {"title": f"{title} {detail}" if detail else title, "options": []}
+        if table:
+            current["table"] = table
+        if detail and not detail.endswith(("?", "？", "؟")):
+            body = [detail, *body]
+        result.append((current, requests_input(title, body, table)))
+    questions = [q for q, asked in result if asked or q["options"]]
+    if not listed or len(result) < 2:
+        direct = len(result) == len(questions) == 1 and direct_prompt(questions[0]["title"], lines)
+        questions = [q for q in questions if len(q["options"]) >= 2
+                     or (not q["options"] and (q.get("table") or direct))]
+    elif any(len(q["options"]) == 1 for q in questions) or not list_requests_input(intro, questions):
         return []
-    return result
+    return [dict(q, id=f"{item['id']}:{index}") for index, q in enumerate(questions)]
+
+
+def title_key(question):
+    return " ".join(question["title"].casefold().split())
 
 
 def snapshot(server, thread_id, cwd, key, batch=None):
     thread = server.call("thread/read", {"threadId": thread_id})["thread"]
     if thread.get("id") != thread_id or not eligible(thread, cwd):
-        raise BridgeError("This thread or folder changed. Link the terminal again.")
+        raise BridgeError("This thread or folder changed. Copy any drafts before dismissing.")
     idle = thread["status"]["type"] == "idle"
     turns = server.call("thread/turns/list", {"threadId": thread_id, "limit": 1, "itemsView": "summary"})["data"]
     if not turns or turns[0]["status"] != ("completed" if idle else "inProgress"):
         return {"state": "idle" if idle else "waiting"}
     turn_id = turns[0]["id"]
-    if idle and (not batch or batch.startswith("list-")):
-        questions = final_questions(turns[0])
-        if not questions:
-            return {"state": "idle"}
-        current = "list-" + digest([key, thread_id, turn_id, questions])
-        return {"state": "finished", "turn": turn_id, "batch": current, "questions": questions}
+    final = final_questions(turns[0]) if idle else []
+    if idle and not final and (not batch or batch.startswith("list-")):
+        return {"state": "idle"}
     questions = []
     for item in pending_items(server, thread_id, turn_id):
         for index, q in enumerate(item["questions"]):
@@ -321,13 +593,21 @@ def snapshot(server, thread_id, cwd, key, batch=None):
             if not title or not isinstance(options, list) or not all(isinstance(s, str) for s in options):
                 raise BridgeError("Unexpected question format. Answer in Codex.")
             questions.append({"id": f"{item['id']}:{index}", "title": title, "options": options})
+    current = digest([key, thread_id, turn_id, questions])
+    extension = {}
+    if final:
+        existing = {title_key(q) for q in questions}
+        extra = [q for q in final if title_key(q) not in existing]
+        if extra:
+            if questions and batch == current:
+                extension["extends"] = current
+            questions.extend(extra)
+            current = "list-" + digest([key, thread_id, turn_id, questions])
     if len({q["id"] for q in questions}) != len(questions):
         raise BridgeError("Duplicate question identifiers. Refresh before answering.")
-    current = digest([key, thread_id, turn_id, questions])
     if idle:
-        # Only revisit structured questions already open in the panel.
-        if questions and batch == current:
-            return {"state": "finished", "turn": turn_id, "batch": current, "questions": questions}
+        if final or (questions and batch == current):
+            return {"state": "finished", "turn": turn_id, "batch": current, "questions": questions, **extension}
         return {"state": "idle"}
     return {"state": "pending" if questions else "waiting", "turn": turn_id,
             "batch": current, "questions": questions}
@@ -363,15 +643,25 @@ def compose(questions, response):
     return text
 
 
-def request(server, op, address, key, cwd, thread_id=None, batch=None, response=None):
+def request(server, op, address, key, cwd, thread_id=None, batch=None, response=None, *, record=None):
+    if op == "discover":
+        return discover(server, cwd, key, record)
     if op == "list":
         return {"key": key, "choices": candidates(server, cwd)}
     if not thread_id or str(uuid.UUID(thread_id)) != thread_id:
         raise BridgeError("Choose a valid Codex thread.")
+    choices, bound = routes(server, cwd, record)
+    selected = next((c for c in choices if c["id"] == thread_id), None)
+    if not selected:
+        if op == "poll":
+            return {"state": "idle"}
+        raise BridgeError("This terminal changed conversations. No reply was sent.")
     current = snapshot(server, thread_id, cwd, key, batch)
     if op == "poll":
-        current["ambiguous"] = bool(other_conversations(server, thread_id))
+        current["ambiguous"] = not bound and bool(other_conversations(server, thread_id))
         return current
+    if batch and current.get("extends") == batch:
+        return {**current, "state": "updated"}
     if op == "send" and current["state"] == "finished" and current["batch"] == batch:
         return {"state": "finished"}
     expected = {"send": "pending", "followup": "finished"}.get(op)
@@ -381,11 +671,11 @@ def request(server, op, address, key, cwd, thread_id=None, batch=None, response=
         text = compose(current["questions"], response)
     except BridgeError as exc:
         return {"state": "invalid", "message": str(exc)}
-    if terminal(address) != (key, cwd):
+    if terminal(address, record) != (key, cwd):
         raise BridgeError("The terminal changed. No reply was sent.")
     others = other_conversations(server, thread_id)
-    if others:
-        token = digest([key, thread_id, batch, op, text, others])
+    if others and not (bound and response.get("shownTitle") == selected["title"]):
+        token = digest([key, thread_id, batch, op, text, others, selected["title"], sorted(c["id"] for c in choices)])
         if response.get("destination") != token:
             thread = server.call("thread/read", {"threadId": thread_id})["thread"]
             return {"state": "destination", "title": title(thread), "token": token}
@@ -425,11 +715,11 @@ def main(op, address, key=None, thread_id=None, batch=None, filename=None):
     response = consume(filename) if op in ("send", "followup") else None
     record = record_for(address)
     actual, cwd = identify(address, record)
-    if op != "list" and key != actual:
-        raise BridgeError("The terminal changed. Link the session again.")
+    if op not in ("discover", "list") and key != actual:
+        raise BridgeError("The terminal changed. Check your draft.")
     socket = private_socket(record)
     with Server(socket) as server:
-        result = request(server, op, address, actual, cwd, thread_id, batch, response)
+        result = request(server, op, address, actual, cwd, thread_id, batch, response, record=record)
     if op == "list":
         result["dedicated"] = socket is not None
     return result

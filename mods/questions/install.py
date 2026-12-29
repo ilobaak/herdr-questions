@@ -17,8 +17,8 @@ HOST = "questions-host"
 PANEL = "questions-panel"
 SIZING = ("size", "min", "max", "hidden", "resizable")
 REQUIRED = {
-    "mod.json", "main.js", "form.js", "answers.js", "colors.js", "bridge.py", "launch.py", "requirements.txt",
-    "check.svg", "close.svg", "collapse.svg", "edit.svg", "inline.svg",
+    "mod.json", "main.js", "form.js", "answers.js", "anchors.js", "positions.js", "colors.js", "bridge.py", "launch.py", "requirements.txt",
+    "check.svg", "close.svg", "collapse.svg", "conversation.svg", "edit.svg", "inline.svg",
     "next.svg", "previous.svg", "side.svg", "tray.svg",
 }
 ASSETS = REQUIRED | {"install.py", "README.md", "RECIPE.md", "preview.png", "LICENSE"}
@@ -58,7 +58,7 @@ def configure(layout, name):
     tab = tabs[0]
     tab_id = tab.get("id")
     panel = {"id": PANEL, "type": "block", "content": {"mod": "questions"},
-             "size": {"px": 36}, "min": 32}
+             "size": {"px": 0}, "min": 0}
     host = {"id": HOST, "type": "column", "children": [tab, panel]}
     if layout is tab:
         # A single-block layout keeps its window settings on the new root.

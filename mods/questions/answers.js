@@ -12,9 +12,14 @@ export class Answer {
     this.id = question.id;
     this.title = question.title;
     this.options = question.options ?? [];
+    this.choices = new Set();
+    this.exclusive = /\b(?:choose|pick|select|which|only)\s+(?:(?:only|just|exactly)\s+)?(?:one|1|a single)\b/i.test(this.title)
+      || (this.options.length === 2 && this.options.some(s => /^yes\b/i.test(s)) && this.options.some(s => /^no\b/i.test(s)));
+    this.table = question.table;
+    this.checked = this.table && !this.options.length ? new Set() : null;
     this.skipped = false;
     this.selection = null;
-    this.editing = false;
+    this.editMode = null;
     this.drafts = new Map();
     this.source = null;
   }
@@ -23,34 +28,92 @@ export class Answer {
     return this.drafts.get(this.source) ?? this.options[this.source] ?? "";
   }
 
+  get editing() {
+    return this.editMode !== null;
+  }
+
   get pending() {
     return this.editing && !this.skipped ? this.draft.trim() : "";
   }
 
+  get inlineText() {
+    return this.editing ? this.draft : this.selection?.text ?? "";
+  }
+
+  get combined() {
+    return this.choices.size > 1 || (this.choices.size === 1 && (!!this.selection || this.editMode === "details"));
+  }
+
+  get reply() {
+    const text = this.inlineText.trim();
+    const lines = [];
+    if (this.checked?.size) {
+      this.table.rows.forEach((cells, i) => {
+        if (this.checked.has(i)) lines.push("- " + cells.join(" | "));
+      });
+    } else if (this.choices.size && this.editMode !== "replace") {
+      this.options.forEach((option, i) => {
+        if (this.choices.has(i)) lines.push(this.choices.size === 1 ? option : "- " + option);
+      });
+    }
+    if (text) lines.push(text);
+    return lines.join("\n");
+  }
+
   get value() {
-    return this.skipped || this.editing ? "" : this.selection?.text ?? "";
+    if (this.skipped || this.pending) return "";
+    return this.reply;
   }
 
   get status() {
     if (this.skipped) return "Skipped";
-    if (this.editing) return "Draft";
-    return this.selection ? "Answered" : "Unanswered";
+    if (this.value) return "Answered";
+    return this.editing ? "Draft" : "Unanswered";
   }
 
   get selectedOption() {
-    return this.value && this.selection.kind === "choice" ? this.selection.source : null;
+    return !this.skipped && !this.editing && this.choices.size === 1 && !this.selection
+      ? this.choices.values().next().value : null;
+  }
+
+  toggleRow(index) {
+    this.skipped = false;
+    if (!this.checked.delete(index)) this.checked.add(index);
+  }
+
+  toggleAll() {
+    this.skipped = false;
+    if (this.checked.size === this.table.rows.length) this.checked.clear();
+    else this.table.rows.forEach((_, i) => this.checked.add(i));
   }
 
   choose(index) {
     const deselect = this.selectedOption === index;
-    this.skipped = this.editing = false;
-    this.selection = deselect ? null : { kind: "choice", source: index, text: this.options[index] };
+    this.skipped = false;
+    this.editMode = null;
+    this.selection = null;
+    this.choices.clear();
+    if (!deselect) this.choices.add(index);
+  }
+
+  toggleOption(index) {
+    this.skipped = false;
+    if (this.editing) this.editMode = "details";
+    if (this.choices.delete(index)) return;
+    if (this.exclusive) this.choices.clear();
+    this.choices.add(index);
+  }
+
+  writeInline(text) {
+    this.selection = text ? { source: null, text } : null;
+    if (text) this.drafts.set(null, text);
+    else this.drafts.delete(null);
   }
 
   edit(source = null) {
     this.skipped = false;
     this.source = source;
-    this.editing = true;
+    this.editMode = this.checked || this.combined ? "details" : "replace";
   }
 
   type(text) {
@@ -58,16 +121,17 @@ export class Answer {
   }
 
   cancel() {
-    if (this.selection?.kind === "custom") this.type(this.selection.text);
-    this.editing = false;
+    if (this.selection) this.type(this.selection.text);
+    this.editMode = null;
   }
 
   confirm() {
     const text = this.pending;
     if (!text) return false;
-    this.selection = { kind: "custom", source: this.source, text };
+    if (this.editMode === "replace") this.choices.clear();
+    this.selection = { source: this.source, text };
     this.drafts.set(this.source, text);
-    this.editing = false;
+    this.editMode = null;
     return true;
   }
 }
@@ -131,7 +195,7 @@ export class Answers {
   copy(note) {
     const lines = [];
     for (const row of this.rows) {
-      const text = row.editing ? row.draft : row.selection?.text;
+      const text = row.reply;
       if (text) lines.push(row.title + "\n" + text);
     }
     if (note.trim()) lines.push(note.trim());
